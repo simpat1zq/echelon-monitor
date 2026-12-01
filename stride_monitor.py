@@ -706,6 +706,13 @@ class StrideBLE:
         self.last_d1 = b""
         self.model = None
         self.packet_log = collections.deque(maxlen=150)
+        # While the treadmill is off or out of reach the reconnect loop runs
+        # every few seconds; these keep it from logging the same thing each time.
+        self._missing_since = None
+        self._last_error = None
+
+    def _retrying(self):
+        return self._missing_since is not None or self._last_error is not None
 
     async def find_device(self):
         from bleak import BleakScanner
@@ -723,10 +730,11 @@ class StrideBLE:
                 return BLEDevice(address, name, {"path": path, "props": {}})
 
         if self.address:
-            log.info("Scanning for %s ...", self.address)
+            log.log(logging.DEBUG if self._retrying() else logging.INFO, "Scanning for %s ...", self.address)
             device = await BleakScanner.find_device_by_address(self.address, timeout=15)
         else:
-            log.info("Scanning for a treadmill whose name contains %r ...", self.name_prefix)
+            log.log(logging.DEBUG if self._retrying() else logging.INFO,
+                    "Scanning for a treadmill whose name contains %r ...", self.name_prefix)
             device = await BleakScanner.find_device_by_filter(
                 lambda d, adv: self.name_prefix in (d.name or adv.local_name or "").upper()
                 or SERVICE_UUID in [u.lower() for u in adv.service_uuids],
@@ -740,7 +748,8 @@ class StrideBLE:
             from bleak.backends.device import BLEDevice
 
             path, address, name, _ = known[0]
-            log.info("Not seen in the scan; trying a direct connection to %s.", address)
+            log.log(logging.DEBUG if self._retrying() else logging.INFO,
+                    "Not seen in the scan; trying a direct connection to %s.", address)
             return BLEDevice(address, name, {"path": path, "props": {}})
         return None
 
@@ -767,14 +776,17 @@ class StrideBLE:
         await self.write(hexstr)
 
     def log_gatt(self, client):
-        log.info("GATT services offered by the treadmill:")
+        if not self.debug:
+            return
+        log.debug("GATT services offered by the treadmill:")
         for service in client.services:
-            log.info("  service %s  %s", service.uuid, service.description)
+            log.debug("  service %s  %s", service.uuid, service.description)
             for char in service.characteristics:
-                log.info("    char %s  [%s]  %s", char.uuid, ",".join(char.properties), char.description)
+                log.debug("    char %s  [%s]  %s", char.uuid, ",".join(char.properties), char.description)
 
     def on_other_notify(self, char, data: bytearray):
-        log.info("RX(other %s) %s", char.uuid[4:8], data.hex(" "))
+        if self.debug:
+            log.debug("RX(other %s) %s", char.uuid[4:8], data.hex(" "))
         self._log_packet("RX", data)
 
     def on_ftms(self, _char, data: bytearray):
@@ -857,8 +869,13 @@ class StrideBLE:
             try:
                 device = await self.find_device()
                 if device is None:
-                    log.warning("Treadmill not found. Is it powered on, and is the "
-                                "tablet/app disconnected? Retrying in 5s.")
+                    if self._missing_since is None:
+                        self._missing_since = time.monotonic()
+                        log.warning("Treadmill not found. Is it powered on, and is the tablet/app "
+                                    "disconnected? Retrying every few seconds; the next log line "
+                                    "will be when it's found.")
+                    else:
+                        log.debug("Treadmill still not found; retrying in 5s.")
                     await asyncio.sleep(5)
                     continue
                 name = device.name or ""
@@ -866,7 +883,8 @@ class StrideBLE:
                     self.is_stride4 = name.upper().startswith("STRIDE4")
                 else:
                     self.is_stride4 = self.protocol == "stride4"
-                log.info("Connecting to %s (%s)%s", name, device.address,
+                log.log(logging.DEBUG if self._last_error else logging.INFO,
+                        "Connecting to %s (%s)%s", name, device.address,
                          " [Stride4 mode]" if self.is_stride4 else "")
                 disconnected = asyncio.Event()
                 client = BleakClient(device, disconnected_callback=lambda _c: disconnected.set())
@@ -876,7 +894,13 @@ class StrideBLE:
                 await self.send_init()
                 self.workout.connected = True
                 self.workout.device = name or device.address
-                log.info("Connected. Streaming data.")
+                if self._missing_since is not None:
+                    log.info("Connected after %d min without the treadmill. Streaming data.",
+                             (time.monotonic() - self._missing_since) // 60)
+                else:
+                    log.info("Connected. Streaming data.")
+                self._missing_since = None
+                self._last_error = None
                 connected_at = time.monotonic()
                 switched = False
                 while not disconnected.is_set():
@@ -909,7 +933,11 @@ class StrideBLE:
                           "check_host.sh; in Docker, mount /run/dbus/system_bus_socket.")
                 await asyncio.sleep(10)
             except Exception as exc:  # noqa: BLE001
-                log.warning("BLE error: %s", exc)
+                if str(exc) != self._last_error:
+                    log.warning("BLE error: %s (the same error again won't be logged)", exc)
+                else:
+                    log.debug("BLE error again: %s", exc)
+                self._last_error = str(exc)
                 if client is not None:
                     try:
                         await client.disconnect()
@@ -962,7 +990,7 @@ class StrideBLE:
             # Qt (and so QZ) writes with response by default; only skip the
             # response if the characteristic can't do it.
             self.write_response = "write" in write_char.properties
-            log.info("Writing commands %s response.", "with" if self.write_response else "without")
+            log.debug("Writing commands %s response.", "with" if self.write_response else "without")
         else:
             log.warning("No Echelon command characteristic; relying on other services only.")
         for char in [c for svc in client.services for c in svc.characteristics]:
@@ -977,7 +1005,7 @@ class StrideBLE:
                 handler = self.on_other_notify
             try:
                 await client.start_notify(char, handler)
-                log.info("Subscribed to %s", uuid)
+                log.debug("Subscribed to %s", uuid)
             except Exception as exc:  # noqa: BLE001
                 log.warning("Couldn't subscribe to %s: %s", uuid, exc)
 
@@ -1429,7 +1457,9 @@ async def main_async(args):
     charger = Charger(args.ha_url, args.ha_token, args.ha_switch, lambda: (50, 75))
     if charger.configured:
         log.info("Tablet charger: %s through Home Assistant at %s.", args.ha_switch, args.ha_url)
-    runner = web.AppRunner(make_app(workout, ble, faces, charger))
+    # No per-request access log: the dashboard and the tablet poll /api/state
+    # about once a second, which was most of the container's log output.
+    runner = web.AppRunner(make_app(workout, ble, faces, charger), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, args.host, args.port).start()
     log.info("Echelon Monitor version %s%s", APP_VERSION[:7],
