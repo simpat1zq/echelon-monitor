@@ -33,6 +33,35 @@ from aiohttp import web
 
 log = logging.getLogger("stride")
 
+
+class RepeatFilter(logging.Filter):
+    """Safety net against log floods: let at most `burst` copies of the same
+    message through per `window` seconds, then note how many were dropped."""
+
+    def __init__(self, burst=5, window=60):
+        super().__init__()
+        self.burst, self.window = burst, window
+        self.seen = {}  # key -> [window start, count, dropped]
+
+    def filter(self, record):
+        exc = record.exc_info[0].__name__ if record.exc_info and record.exc_info[0] else ""
+        key = (record.name, record.levelno, str(record.msg)[:120], exc)
+        now = time.monotonic()
+        entry = self.seen.get(key)
+        if entry is None or now - entry[0] > self.window:
+            dropped = entry[2] if entry else 0
+            self.seen[key] = [now, 1, 0]
+            if len(self.seen) > 500:
+                self.seen = {k: v for k, v in self.seen.items() if now - v[0] <= self.window}
+            if dropped:
+                record.msg = f"{record.msg} [{dropped} identical lines dropped]"
+            return True
+        entry[1] += 1
+        if entry[1] <= self.burst:
+            return True
+        entry[2] += 1
+        return False
+
 SERVICE_UUID = "0bf669f1-45f2-11e7-9598-0800200c9a66"
 WRITE_UUID = "0bf669f2-45f2-11e7-9598-0800200c9a66"
 NOTIFY_UUIDS = (
@@ -710,6 +739,7 @@ class StrideBLE:
         # every few seconds; these keep it from logging the same thing each time.
         self._missing_since = None
         self._last_error = None
+        self._bus = None
 
     def _retrying(self):
         return self._missing_since is not None or self._last_error is not None
@@ -953,18 +983,29 @@ class StrideBLE:
         return self.name_prefix in (name or "").upper()
 
     async def _bluez_call(self, path, interface, member):
+        # One long-lived system-bus connection. Opening and closing a new one on
+        # every reconnect attempt let dbus_fast's cleanup race a reused socket
+        # number, which on 5 Nov looped "File descriptor N is used by transport"
+        # tracebacks into 6 GB of container log in a few minutes.
         from dbus_fast import BusType, Message, MessageType
         from dbus_fast.aio import MessageBus
 
-        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        if self._bus is None or not self._bus.connected:
+            self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
         try:
-            reply = await bus.call(Message(destination="org.bluez", path=path,
-                                           interface=interface, member=member))
-            if reply.message_type == MessageType.ERROR:
-                raise RuntimeError(f"{member} failed: {reply.error_name} {reply.body}")
-            return reply.body
-        finally:
-            bus.disconnect()
+            reply = await self._bus.call(Message(destination="org.bluez", path=path,
+                                                 interface=interface, member=member))
+        except Exception:
+            bus, self._bus = self._bus, None
+            try:
+                bus.disconnect()
+                await asyncio.wait_for(bus.wait_for_disconnect(), 5)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        if reply.message_type == MessageType.ERROR:
+            raise RuntimeError(f"{member} failed: {reply.error_name} {reply.body}")
+        return reply.body
 
     async def known_treadmills(self):
         """Treadmills BlueZ already knows about: [(path, address, name, connected)]."""
@@ -1528,6 +1569,9 @@ def main():
 
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if not args.debug:
+        for handler in logging.getLogger().handlers:
+            handler.addFilter(RepeatFilter())
     # bleak's own debug output repeats every write; keep it quiet either way.
     logging.getLogger("bleak").setLevel(logging.WARNING)
     try:
